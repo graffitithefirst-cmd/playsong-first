@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>คิวเพลงวงเหล้า</title>
+<link href="https://fonts.googleapis.com/css2?family=Chonburi&family=IBM+Plex+Sans+Thai:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0f2b23;--card:#183d32;--ink:#f1f7ee;--dim:#a9c4b6;--beer:#f4b41a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 'IBM Plex Sans Thai',sans-serif;padding:16px}
+main{max-width:640px;margin:auto}
+h1,h2{font-family:Chonburi,serif;font-weight:400;margin:16px 0 8px}
+h1{color:var(--beer)}
+input,button{font:inherit;border-radius:10px;border:1px solid #4a7565;padding:10px 14px}
+input{background:#0a1f19;color:var(--ink);width:100%;margin:4px 0}
+button{background:var(--beer);color:#1c1400;border:0;font-weight:600;cursor:pointer}
+.song{display:flex;gap:10px;align-items:center;background:var(--card);border-radius:10px;padding:8px;margin:6px 0}
+.song img{width:72px;border-radius:6px}
+.song div{flex:1;min-width:0}
+small,.dim{color:var(--dim)}
+a{color:var(--beer)}
+#player{width:100%;aspect-ratio:16/9;background:#000}
+#qr{background:#fff;padding:12px;width:max-content;border-radius:10px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>คิวเพลงวงเหล้า</h1>
+<p id="status" class="dim">กำลังเชื่อมต่อ…</p>
+
+<section id="host" hidden>
+  <div id="player"></div>
+  <p><button id="start">เริ่มเล่น</button> <button id="skip">ข้ามเพลง</button></p>
+  <h2>ให้เพื่อนสแกน</h2>
+  <div id="qr"></div>
+  <p><a id="link" target="_blank"></a></p>
+  <label><input type="checkbox" id="fair" checked style="width:auto"> สลับคิวให้ทุกคนได้ร้องทั่วกัน</label>
+  <details><summary>ตั้งค่าการค้นหาเพลง (YouTube API key)</summary>
+    <input id="key" type="password" placeholder="วาง API key ที่นี่">
+    <small>เก็บไว้ในเครื่องนี้เท่านั้น ไม่ส่งให้เพื่อน</small>
+  </details>
+</section>
+
+<section id="guest" hidden>
+  <input id="name" placeholder="ชื่อเล่นของคุณ" maxlength="20">
+  <input id="q" placeholder="พิมพ์ชื่อเพลง หรือวางลิงก์ YouTube">
+  <button id="find">ค้นหา</button>
+  <p id="msg" class="dim"></p>
+  <div id="results"></div>
+</section>
+
+<h2>กำลังเล่น</h2><div id="now"></div>
+<h2>คิวถัดไป</h2><div id="list"></div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const room=new URLSearchParams(location.search).get('room');
+const isHost=!room;
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch{}};
+const vid=s=>(s.match(/(?:youtu\.be\/|[?&]v=|shorts\/|live\/)([\w-]{11})/)||[])[1];
+const thumb=id=>`https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
+let state=isHost?load('wong-state',{now:null,queue:[]}):{now:null,queue:[]};
+
+function row(s,label,action){
+  const d=document.createElement('div');d.className='song';
+  const i=new Image();i.src=thumb(s.id);i.alt='';
+  const t=document.createElement('div');t.textContent=s.title;
+  if(s.by){const b=document.createElement('small');b.textContent=' ขอโดย '+s.by;t.append(document.createElement('br'),b)}
+  d.append(i,t);
+  if(label){const b=document.createElement('button');b.textContent=label;b.onclick=()=>action(b);d.append(b)}
+  return d;
+}
+function render(){
+  $('now').replaceChildren(state.now?row(state.now):'ยังไม่มีเพลง');
+  $('list').replaceChildren(...(state.queue.length?state.queue.map((s,n)=>
+    row(s,isHost?'ลบ':null,()=>{state.queue.splice(n,1);sync()})):['คิวว่าง เลือกเพลงได้เลย']));
+}
+
+/* ---------- เครื่องเปิดเพลง ---------- */
+if(isHost){
+  let player,ready=false,started=false,conns=[];
+  const cache={};
+  const id=load('wong-room',null)||'wong-'+Math.random().toString(36).slice(2,10);
+  save('wong-room',id);
+  $('host').hidden=false;
+  const url=location.origin+location.pathname+'?room='+id;
+  new QRCode($('qr'),{text:url,width:200,height:200});
+  $('link').href=$('link').textContent=url;
+  $('key').value=load('wong-key','');
+  $('key').oninput=e=>save('wong-key',e.target.value.trim());
+
+  window.sync=()=>{save('wong-state',state);render();conns.forEach(c=>c.open&&c.send({type:'state',state}))};
+  const play=()=>{if(ready&&started&&state.now)player.loadVideoById(state.now.id)};
+  const next=()=>{state.now=state.queue.shift()||null;sync();if(state.now)play();else if(ready)player.stopVideo()};
+  const add=s=>{
+    let at=state.queue.length;
+    if($('fair').checked){
+      const seen={};if(state.now)seen[state.now.by]=0;
+      const rounds=state.queue.map(x=>seen[x.by]=(seen[x.by]??-1)+1);
+      const mine=(seen[s.by]??-1)+1;
+      const i=rounds.findIndex(r=>r>mine);if(i>=0)at=i;
+    }
+    state.queue.splice(at,0,s);
+    if(!state.now)next();else sync();
+  };
+
+  window.onYouTubeIframeAPIReady=()=>{player=new YT.Player('player',{playerVars:{playsinline:1},events:{
+    onReady:()=>{ready=true;play()},
+    onStateChange:e=>{if(e.data===YT.PlayerState.ENDED)next()},
+    onError:()=>setTimeout(next,1500)
+  }})};
+  const tag=document.createElement('script');tag.src='https://www.youtube.com/iframe_api';document.head.append(tag);
+  $('start').onclick=()=>{started=true;if(!state.now)next();else play();navigator.wakeLock?.request('screen').catch(()=>{})};
+  $('skip').onclick=next;
+
+  async function search(q){
+    if(cache[q])return{items:cache[q]};
+    const key=load('wong-key','');
+    if(!key)return{error:'ยังค้นด้วยชื่อไม่ได้ ให้วางลิงก์ YouTube แทน'};
+    try{
+      const r=await fetch('https://www.googleapis.com/youtube/v3/search?'+new URLSearchParams({part:'snippet',type:'video',videoEmbeddable:'true',maxResults:8,q,key}));
+      const j=await r.json();
+      if(!r.ok)return{error:'ค้นหาไม่สำเร็จ (อาจครบโควตาวันนี้หรือ key ผิด) วางลิงก์ YouTube แทนได้'};
+      const decode=s=>new DOMParser().parseFromString(s,'text/html').body.textContent;
+      return{items:cache[q]=j.items.map(x=>({id:x.id.videoId,title:decode(x.snippet.title)}))};
+    }catch{return{error:'ค้นหาไม่สำเร็จ ลองใหม่อีกครั้ง'}}
+  }
+
+  (function open(){
+    const peer=new Peer(id);
+    peer.on('open',()=>$('status').textContent='ห้องพร้อมแล้ว เปิดหน้านี้ค้างไว้');
+    peer.on('disconnected',()=>setTimeout(()=>!peer.destroyed&&peer.reconnect(),2000));
+    peer.on('error',e=>{if(e.type==='unavailable-id'){peer.destroy();setTimeout(open,4000)}
+      else $('status').textContent='การเชื่อมต่อมีปัญหา: '+e.type});
+    peer.on('connection',c=>{
+      c.on('open',()=>{conns.push(c);c.send({type:'state',state})});
+      c.on('close',()=>conns=conns.filter(x=>x!==c));
+      c.on('data',async m=>{
+        if(m.type==='search')c.send({type:'results',...await search(String(m.q).slice(0,100))});
+        if(m.type==='add'&&/^[\w-]{11}$/.test(m.song?.id)&&state.queue.length<100)
+          add({id:m.song.id,title:String(m.song.title).slice(0,150),by:String(m.song.by).slice(0,20)});
+      });
+    });
+  })();
+}
+
+/* ---------- มือถือเพื่อน ---------- */
+else{
+  let conn,peer;
+  $('guest').hidden=false;
+  $('name').value=load('wong-name','');
+  $('name').oninput=e=>save('wong-name',e.target.value);
+  const connect=()=>{
+    peer?.destroy();
+    $('status').textContent='กำลังเชื่อมต่อ…';
+    peer=new Peer();
+    peer.on('open',()=>{
+      conn=peer.connect(room,{reliable:true});
+      conn.on('open',()=>$('status').textContent='เข้าวงแล้ว');
+      conn.on('close',()=>$('status').textContent='หลุดจากวง แตะที่นี่เพื่อต่อใหม่');
+      conn.on('data',m=>{
+        if(m.type==='state'){state=m.state;render()}
+        if(m.type==='results')show(m);
+      });
+    });
+    peer.on('error',()=>$('status').textContent='ต่อไม่ได้ เช็กว่าเครื่องเปิดเพลงเปิดอยู่ แล้วแตะที่นี่');
+  };
+  $('status').onclick=connect;
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!conn?.open)connect()});
+
+  const pick=(s,b)=>{
+    const by=$('name').value.trim();
+    if(!by){$('msg').textContent='ใส่ชื่อเล่นก่อนนะ';return $('name').focus()}
+    if(!conn?.open)return connect();
+    conn.send({type:'add',song:{...s,by}});b.textContent='เข้าคิวแล้ว';b.disabled=true;
+  };
+  function show(m){
+    $('msg').textContent=m.error||(m.items.length?'':'ไม่เจอเพลงนี้ ลองพิมพ์ชื่อศิลปินด้วย');
+    $('results').replaceChildren(...(m.items||[]).map(s=>row(s,'เพิ่ม',b=>pick(s,b))));
+  }
+  $('find').onclick=async()=>{
+    const q=$('q').value.trim();if(!q)return;
+    if(!conn?.open)return connect();
+    const id=vid(q);
+    if(!id){$('msg').textContent='กำลังค้นหา…';return conn.send({type:'search',q})}
+    let title='เพลงจากลิงก์ YouTube';
+    try{title=(await(await fetch('https://noembed.com/embed?url=https://youtu.be/'+id)).json()).title||title}catch{}
+    show({items:[{id,title}]});
+  };
+  $('q').onkeydown=e=>{if(e.key==='Enter')$('find').click()};
+}
+render();
+</script>
+</body>
+</html>
